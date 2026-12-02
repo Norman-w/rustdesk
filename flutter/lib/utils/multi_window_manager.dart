@@ -178,9 +178,11 @@ class RustDeskMultiWindowManager {
         overrideType: type,
       ));
     }
-    // The child engine shows the window after Flutter has built its content
-    // and restored its position. Showing it here causes a black pre-render
-    // frame on macOS and can race the first remote session event.
+    // AppKit starts the child Flutter engine when its view first appears.
+    // A hidden child cannot run the Dart code that restores its position.
+    if (isMacOS) {
+      await windowController.show();
+    }
     registerActiveWindow(windowId);
     windows.add(windowId);
     debugPrint('[MultiWindow] created $type window $windowId for $remoteId');
