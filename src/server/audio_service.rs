@@ -16,9 +16,7 @@ use super::*;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use hbb_common::anyhow::anyhow;
 use magnum_opus::{Application::*, Channels::*, Encoder};
-#[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const NAME: &'static str = "audio";
 pub const AUDIO_DATA_SIZE_U8: usize = 960 * 4; // 10ms in 48000 stereo
@@ -39,6 +37,13 @@ static REMOTE_AUDIO_SUBSCRIBERS: AtomicUsize = AtomicUsize::new(0);
 static REMOTE_AUDIO_ROUTE_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static REMOTE_AUDIO_ROUTE_RECOVERY_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+
+// Low-rate counters make the live audio path diagnosable without recording
+// or logging any audio samples. They are intentionally process-local and are
+// reset when a new capture stream is created.
+static AUDIO_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_NONZERO_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_FRAMES_SENT: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(target_os = "macos")]
 pub fn remote_audio_route_is_virtual() -> bool {
@@ -301,6 +306,10 @@ mod cpal_impl {
             _ => {}
         }
         if let Some((_, format)) = &state.stream {
+            log::info!(
+                "remote audio format published after restart (subscribers={})",
+                sp.has_subscribes()
+            );
             sp.send_shared(format.clone());
         }
         RESTARTING.store(false, Ordering::SeqCst);
@@ -318,6 +327,10 @@ mod cpal_impl {
                 _ => {}
             }
             if let Some((_, format)) = &state.stream {
+                log::info!(
+                    "remote audio format published to new subscribers (subscribers={})",
+                    sp.has_subscribes()
+                );
                 sps.send_shared(format.clone());
             }
             Ok(())
@@ -526,6 +539,9 @@ mod cpal_impl {
     where
         T: cpal::SizedSample + dasp::sample::ToSample<f32>,
     {
+        AUDIO_CALLBACKS.store(0, Ordering::Relaxed);
+        AUDIO_NONZERO_CALLBACKS.store(0, Ordering::Relaxed);
+        AUDIO_FRAMES_SENT.store(0, Ordering::Relaxed);
         let err_fn = move |err| {
             // CoreAudio can invalidate the loopback stream when the default
             // output changes. Logging alone leaves the phone with the first
@@ -563,6 +579,22 @@ mod cpal_impl {
             &stream_config,
             move |data: &[T], _: &InputCallbackInfo| {
                 let buffer: Vec<f32> = data.iter().map(|s| T::to_sample(*s)).collect();
+                let callback_no = AUDIO_CALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+                let max_abs = buffer
+                    .iter()
+                    .fold(0.0_f32, |max, sample| max.max(sample.abs()));
+                if max_abs > 0.0 {
+                    AUDIO_NONZERO_CALLBACKS.fetch_add(1, Ordering::Relaxed);
+                }
+                if callback_no == 1 || callback_no % 100 == 0 {
+                    log::info!(
+                        "remote audio capture callback={} samples={} max_abs={:.6} nonzero_callbacks={}",
+                        callback_no,
+                        buffer.len(),
+                        max_abs,
+                        AUDIO_NONZERO_CALLBACKS.load(Ordering::Relaxed)
+                    );
+                }
                 let mut lock = INPUT_BUFFER.lock().unwrap();
                 lock.extend(buffer);
                 while lock.len() >= rechannel_len {
@@ -654,6 +686,15 @@ fn send_f32(data: &[f32], encoder: &mut Encoder, sp: &GenericService) {
     #[cfg(not(target_os = "android"))]
     match encoder.encode_vec_float(data, data.len() * 6) {
         Ok(data) => {
+            let frame_no = AUDIO_FRAMES_SENT.fetch_add(1, Ordering::Relaxed) + 1;
+            if frame_no == 1 || frame_no % 100 == 0 {
+                log::info!(
+                    "remote audio opus frame={} bytes={} subscribers={}",
+                    frame_no,
+                    data.len(),
+                    sp.has_subscribes()
+                );
+            }
             let mut msg_out = Message::new();
             msg_out.set_audio_frame(AudioFrame {
                 data: data.into(),
