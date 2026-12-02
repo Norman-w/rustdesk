@@ -459,10 +459,16 @@ mod cpal_impl {
                 }
             }
         }
-        let device = device.unwrap_or(
-            HOST.default_input_device()
+        let device = match device {
+            Some(device) => device,
+            // During a phone call the default input may be the phone microphone.
+            #[cfg(target_os = "macos")]
+            None if audio_input == super::NORMAN_REMOTE_AUDIO_OUTPUT_DEVICE => {
+                return Err(anyhow!("Norman Remote Audio capture device unavailable"));
+            }
+            None => HOST.default_input_device()
                 .with_context(|| "Failed to get default input device for loopback")?,
-        );
+        };
         log::info!("Input device: {}", device.name().unwrap_or("".to_owned()));
         let format = device
             .default_input_config()
