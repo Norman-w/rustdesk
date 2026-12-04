@@ -1347,6 +1347,24 @@ void ClearOwnedVirtualDisplayState() {
     if (descriptor != nil) [descriptor release];
 }
 
+// applySettings publishes the new modes, but WindowServer can select a
+// lower-resolution mode when the virtual display was created at a smaller size.
+bool SelectOwnedVirtualDisplayRaster(CGDirectDisplayID displayID, uint32_t width, uint32_t height) {
+    CFArrayRef modes = getAllModes(displayID);
+    if (modes == nullptr) return false;
+    bool selected = false;
+    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (CGDisplayModeGetWidth(mode) == width && CGDisplayModeGetHeight(mode) == height &&
+            CGDisplayModeGetPixelWidth(mode) == width && CGDisplayModeGetPixelHeight(mode) == height) {
+            selected = CGDisplaySetDisplayMode(displayID, mode, nullptr) == kCGErrorSuccess;
+            break;
+        }
+    }
+    CFRelease(modes);
+    return selected;
+}
+
 bool WaitForOwnedVirtualDisplayRaster(uint32_t width,
                                       uint32_t height,
                                       CGDirectDisplayID *displayIDOut,
@@ -1358,6 +1376,8 @@ bool WaitForOwnedVirtualDisplayRaster(uint32_t width,
     uint32_t previousWidth = 0;
     uint32_t previousHeight = 0;
     size_t stableSamples = 0;
+    bool selectedTargetMode = false;
+    auto nextSelection = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
     while (std::chrono::steady_clock::now() < deadline) {
         if (!OwnedVirtualDisplayTopologyIsSafe(false)) {
             if (failureStatusOut != nullptr) *failureStatusOut = kOwnedVirtualDisplayUnsafeTopology;
@@ -1371,6 +1391,10 @@ bool WaitForOwnedVirtualDisplayRaster(uint32_t width,
             bool targetMatches = pixelWidth == width && pixelHeight == height &&
                 std::fabs(bounds.size.width - static_cast<double>(width)) < 0.5 &&
                 std::fabs(bounds.size.height - static_cast<double>(height)) < 0.5;
+            if (!targetMatches && !selectedTargetMode && std::chrono::steady_clock::now() >= nextSelection) {
+                selectedTargetMode = SelectOwnedVirtualDisplayRaster(displayID, width, height);
+                nextSelection = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            }
             if (targetMatches && displayID == previousID &&
                 pixelWidth == previousWidth && pixelHeight == previousHeight) {
                 ++stableSamples;
